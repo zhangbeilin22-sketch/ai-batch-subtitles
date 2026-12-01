@@ -1,0 +1,6 @@
+* text=auto
+*.py text eol=lf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+*.png binary
+*.ico binary
