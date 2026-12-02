@@ -255,6 +255,9 @@ def extract_audio(
         "-i", str(video),
         "-vn",
         "-map", "0:a:0",
+        # Keep audio on the container playback clock, including leading silence
+        # and timestamp gaps. WAV itself has no presentation timestamps.
+        "-af", "aresample=16000:async=1:first_pts=0",
         "-ac", "1",
         "-ar", "16000",
         "-c:a", "pcm_s16le",

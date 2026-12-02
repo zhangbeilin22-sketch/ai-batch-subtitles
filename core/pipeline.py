@@ -1,6 +1,7 @@
 """批处理流水线：串行识别、翻译、写字幕、清理与恢复。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -12,8 +13,10 @@ from typing import Callable
 
 from .asr import AsrError, ProcessController, ProcessStopped, extract_audio, probe_duration, run_asr, select_language
 from .srt import (
+    Cue,
     apply_translations,
     compare_timeline,
+    cues_to_srt,
     parse_srt,
     write_srt,
 )
@@ -228,17 +231,8 @@ class BatchRunner:
                 raise RuntimeError(f"视频不存在或 NAS 未连接：{video}")
             if video.stat().st_size <= 0:
                 raise RuntimeError("视频文件为空")
-            target = video.with_name(video.stem + settings.output_suffix_safe)
-            if settings.skip_existing and target.exists():
-                self._update(
-                    job.id,
-                    status="skipped",
-                    progress=100,
-                    output=str(target),
-                    message="已有同名中文字幕，已跳过",
-                    save=True,
-                )
-                self.logger.info(f"跳过：已有 {target.name}")
+            target = self.store.output_target(job, settings.output_suffix_safe)
+            if settings.skip_existing and target.is_file() and self._skip_existing(job, target):
                 return
             if target.exists() and not settings.skip_existing:
                 self.logger.warn(f"目标已存在，将按设置覆盖：{target}")
@@ -251,7 +245,7 @@ class BatchRunner:
             audio = work / "audio.wav"
             audio_marker = work / "audio.ok"
             signature = file_signature(video)
-            expected_audio = sha1_text(signature + "|16k-mono")
+            expected_audio = sha1_text(signature + "|16k-mono-playback-clock-v2")
             audio_ok = self._marker_ok(audio_marker, expected_audio) and audio.exists() and audio.stat().st_size > 1024
 
             if audio_ok:
@@ -272,7 +266,7 @@ class BatchRunner:
                 self._update(job.id, duration=duration, save=True)
 
             settings = select_language(settings, audio, work, self.controller, self.logger.log)
-            asr_key = self._asr_cache_key(settings, signature)
+            asr_key = self._asr_cache_key(settings, expected_audio)
             asr_marker = work / ("source-" + settings.language + ".ok")
             ja_srt = work / ("source-" + settings.language + ".srt")
             asr_ok = self._marker_ok(asr_marker, asr_key) and ja_srt.exists()
@@ -347,13 +341,12 @@ class BatchRunner:
             finally:
                 self.gpu_mutex.release()
             translations = outcome.texts
-            self._update(
-                job.id,
-                translated_count=outcome.success_count,
-                failed_count=outcome.failed_count,
-                failed_cues=[f.to_dict() for f in outcome.failures],
-                save=True,
-            )
+            try:
+                outcome.require_publishable()
+            except TranslationError:
+                self._update(job.id, translated_count=0, failed_count=outcome.failed_count, publishing_sha256="",
+                             failed_cues=[f.to_dict() for f in outcome.failures], save=True)
+                raise
             translated_cues = apply_translations(cues, translations, max_chars=settings.max_line_chars)
             report = compare_timeline(cues, translated_cues)
             if not report.ok:
@@ -373,10 +366,21 @@ class BatchRunner:
                 message=f"写入中文字幕（成功 {outcome.success_count} / 失败 {outcome.failed_count}）",
                 save=True,
             )
+            # 处理期间可能又加入了同主文件名的视频，或用户添入了自己的 SRT。
+            target = self.store.output_target(job, settings.output_suffix_safe)
+            if settings.skip_existing and target.is_file() and self._skip_existing(job, target):
+                if settings.cleanup:
+                    self._cleanup_work(job, work)
+                return
             if target.exists():
                 backup = target.with_name(target.name + f".backup-{time.time_ns()}")
                 shutil.copy2(target, backup)
                 self.logger.info(f"保留已有字幕备份：{backup}")
+            # 先持久化本次失败原文和成品指纹。掉电后仅接纳与本次产物完全一致的文件。
+            digest = hashlib.sha256(cues_to_srt(translated_cues).encode("utf-8-sig")).hexdigest()
+            self._update(job.id, status="writing", output=str(target), publishing_sha256=digest,
+                         translated_count=outcome.success_count, failed_count=outcome.failed_count,
+                         failed_cues=[f.to_dict() for f in outcome.failures], save=True)
             self._publish_srt(target, translated_cues)
             final_cues = parse_srt(target, keep_empty=True)
             final_report = compare_timeline(translated_cues, final_cues)
@@ -398,9 +402,8 @@ class BatchRunner:
                 status=status,
                 progress=100,
                 output=str(target),
-                translated_count=outcome.success_count,
-                failed_count=outcome.failed_count,
-                failed_cues=[f.to_dict() for f in outcome.failures],
+                publishing_sha256="",
+                replacing_sha256="",
                 error_detail="",
                 message=message,
                 save=True,
@@ -425,6 +428,30 @@ class BatchRunner:
             raise
         except Exception:
             raise
+
+    def _skip_existing(self, job: Job, target: Path) -> bool:
+        if job.publishing_sha256:
+            if job.output and Path(job.output) == target and job.output_matches(job.replacing_sha256):
+                return False
+            raise TranslationError("上次字幕发布中断，目标文件与待发布内容不一致。"
+                                   "请先移走现有字幕，或关闭跳过已有字幕后重试。")
+        if job.all_translations_failed:
+            # 仅替换可由旧失败记录逐字节重建的空白字幕。人工补译或来源不明的文件留给用户。
+            if job.output and Path(job.output) == target and len(job.failed_cues) == job.failed_count:
+                try:
+                    old_cues = [Cue(f["index"], f["start_ms"], f["end_ms"], "") for f in job.failed_cues]
+                    expected = cues_to_srt(old_cues).encode("utf-8-sig")
+                    if target.stat().st_size == len(expected) and target.read_bytes() == expected:
+                        job.replacing_sha256 = hashlib.sha256(expected).hexdigest()
+                        return False
+                except (KeyError, ValueError, TypeError, OSError):
+                    pass
+            raise TranslationError("此任务上次翻译全部失败。目标已有字幕，无法确认为原空白输出；"
+                                   "请先移走现有字幕，或关闭跳过已有字幕后重试。")
+        self._update(job.id, status="skipped", progress=100, output=str(target),
+                     message="已有同名中文字幕，已跳过", save=True)
+        self.logger.info(f"跳过：已有 {target.name}")
+        return True
 
     def _prepare_work(self, job: Job, video: Path) -> Path:
         root = work_root()

@@ -20,12 +20,14 @@ Windows 桌面工具，用本地模型把日语或英语视频批量转成简体
 ## 批量生成字幕
 
 1. 在「文件」页添加视频或文件夹，也可以从资源管理器拖放。视频原文件以只读方式打开。
-2. 选择输入语言并开始批处理。默认选日语，默认在视频同目录写入 `.zh-CN.srt`，已有目标字幕会跳过。
-3. 中断后重新打开程序，可利用保存的队列和缓存继续。单条翻译重试用尽后会保留编号和时间轴并留空，可在「翻译」页补译失败条目。
+2. 选择输入语言并开始批处理。默认选日语，在视频同目录写入 `.zh-CN.srt`。例如，同目录有 `film.mp4` 和 `film.mkv` 时，会分别使用 `film.mp4.zh-CN.srt` 和 `film.mkv.zh-CN.srt`。已有对应目标字幕默认跳过。
+3. 中断后重新打开程序，可利用保存的队列和缓存继续。部分对白翻译失败时，程序保留编号和时间轴，可在「翻译」页补译空行。如果所有需要翻译的对白都失败，本次任务报错，并保留已有字幕。
+
+界面与命令行默认使用同一份队列。同一时间只有一个实例可以读写该队列；占用它的程序退出后即可继续。若要独立运行另一组视频，可以给命令行传入 `--state "D:\Batch2\queue.json"`。
 
 英语视频需要兼容的 `ggml-small.en.bin` 等 Whisper GGML 模型。若使用视频语言自动检测，另需 `ggml-base.bin` 等多语言版本。模型放在 `软件/SubtitleEdit/CrispASR/models/` 后会被自动发现，也可用 `config.json` 的 `english_asr_model`、`lid_model` 指定本地路径。英语 SRT 文本翻译仅需 Hy-MT2。 [Whisper GGML 模型](https://huggingface.co/ggerganov/whisper.cpp)
 
-自动关机默认关闭。开启后，队列没有待处理、进行中或失败任务时会弹出 60 秒可取消倒计时。命令行的 `--shutdown-after` 可用 `shutdown /a` 取消计划。
+自动关机默认关闭。开启后，界面会检查当前队列及后台任务，再安排 60 秒倒计时。倒计时中添加任务会先撤销关机；系统撤销失败时，窗口会显示原因并保留重试入口。命令行的 `--shutdown-after` 可用 `shutdown /a` 取消计划。
 
 ## 命令行
 
@@ -90,7 +92,7 @@ py -3.14 app.py --self-test
 ```powershell
 py -3.14 app.py --gui-check
 py -3.14 app.py --self-test
-py -3.14 -m unittest discover -s 测试 -p test_hy_mt2.py
+py -3.14 -m unittest discover -s 测试 -p "test_*.py"
 ```
 
 回归测试需要本地 Hy-MT2 服务。关机测试使用模拟命令，可直接运行。

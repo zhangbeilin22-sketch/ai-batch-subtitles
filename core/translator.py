@@ -143,6 +143,11 @@ class TranslationOutcome:
     failed_count: int = 0
     skipped_count: int = 0
 
+    def require_publishable(self) -> None:
+        if self.failed_count and not self.success_count:
+            detail = f"。首条错误：{self.failures[0].error}" if self.failures else ""
+            raise TranslationError(f"需要翻译的 {self.failed_count} 条字幕全部失败，未写入目标字幕{detail}")
+
     def to_dict(self) -> dict:
         return {
             "texts": self.texts,
@@ -167,10 +172,13 @@ def _stabilize_repetition(text: str) -> str:
     只处理连续重复 >=6 次的单字符，或 2-8 字符单元连续重复 >=5 次；
     保留两次重复以传达语气。正常对白（如“だめだめだめ”三次）不受影响。
     """
-    out = text
-    out = re.sub(r"(.)\1{5,}", r"\1\1", out)
-    out = re.sub(r"(.{2,8}?)\1{4,}", r"\1\1", out)
-    return out
+    def compress(match: re.Match) -> str:
+        unit = match.group(1)
+        # 全角数字、汉字数字等也可能是金额、编号或电话号码。
+        return match.group(0) if any(ch.isnumeric() for ch in unit) else unit * 2
+
+    text = re.sub(r"(.)\1{5,}", compress, text)
+    return re.sub(r"(.{2,8}?)\1{4,}", compress, text)
 
 
 class HyMT2Translator:
@@ -279,7 +287,8 @@ class HyMT2Translator:
         current: list[str] = []
         expected_idx = 1
         for line in raw_lines:
-            m = re.match(r"^\s*(?:\*\*)?(\d+)(?:\*\*)?\s*[\.、:：\)]\s*(.+?)\s*$", line)
+            # “1.5 万元”和“1:30”是正文；编号后的数值可写成“1. 1.5 万元”。
+            m = re.match(r"^\s*(?:\*\*)?(\d+)(?:\*\*)?\s*[\.、:：\)](?!\d)\s*(.+?)\s*$", line)
             if not m:
                 continue
             idx = int(m.group(1))
@@ -414,25 +423,26 @@ def translate_cues(
     source_key = sha1_text(json.dumps(sources, ensure_ascii=False), 32)
     model_key = sha1_text(translator.model, 8)
 
-    def cache_key(index: int) -> str:
-        # 旧版对病态重复句可能缓存了“啊啊……”/“嘘……”等异常结果；
-        # 只对这类句子升级缓存键，普通已译字幕继续复用，避免丢掉进度。
-        version = "hy-mt2-v2-stable" if _stabilize_repetition(sources[index]) != sources[index] else "hy-mt2-v1"
+    def cache_key(index: int, version: str = "hy-mt2-v3-numbers") -> str:
         return f"{version}|{model_key}|{settings.language}|{glossary_key}|{source_key}|{index}"
 
     results: list[str | None] = [None] * total
     skipped: set[int] = set()
     for i, src in enumerate(sources):
-        if not src:
-            results[i] = ""
-            skipped.add(i)
-        elif looks_like_chinese(src):
-            # 原文已经是中文（或中文字幕），保留原文，不送 Hy-MT2，避免“译文与原文相同”误判。
+        if looks_like_chinese(src) or not _needs_translation(src):
             results[i] = src
-            cache[cache_key(i)] = src
             skipped.add(i)
-        elif cache_key(i) in cache and isinstance(cache[cache_key(i)], str) and cache[cache_key(i)].strip():
-            cached = cache[cache_key(i)]
+            continue
+        key = cache_key(i)
+        cached = cache.get(key)
+        if cached is None and not any(ch.isnumeric() for ch in src):
+            # 旧版本可能截短输入数字，或剥掉了译文起始的小数/时刻前缀。
+            # 没有输入数字、译文也不以数字开头的旧断点仍可复用。
+            legacy_version = "hy-mt2-v2-stable" if _stabilize_repetition(src) != src else "hy-mt2-v1"
+            legacy = cache.get(cache_key(i, legacy_version))
+            if isinstance(legacy, str) and not re.match(r"\s*\d", legacy):
+                cached = legacy
+        if isinstance(cached, str) and cached.strip():
             try:
                 ok, _msg = translated_looks_valid(src, cached)
             except Exception:
@@ -441,12 +451,8 @@ def translate_cues(
                 results[i] = cached
             else:
                 # 旧缓存可能是截断/复述提示词/未翻译的坏结果，丢弃后重译。
-                cache.pop(cache_key(i), None)
+                cache.pop(key, None)
                 log("DEBUG", f"第 {cues[i].index} 条缓存译文未通过校验，已重新翻译")
-        elif not _needs_translation(src):
-            results[i] = src
-            cache[cache_key(i)] = src
-            skipped.add(i)
     if progress_cb:
         progress_cb(sum(1 for x in results if x is not None), total)
 
@@ -644,7 +650,7 @@ def translate_cues(
 def _needs_translation(text: str) -> bool:
     if not text.strip():
         return False
-    if re.fullmatch(r"[\s♪♫\-—…\.。,，!！?？~～0-9:：()（）\[\]【】]+", text):
+    if re.fullmatch(r"[\s♪♫\-—…\.。,，!！?？~～\d:：()（）\[\]【】]+", text):
         return False
     return True
 
@@ -681,28 +687,21 @@ def translate_srt_file(
         raise TranslationError("输出不能覆盖原字幕，请指定其他文件名")
     work = app_data_dir() / "tmp" / ("srt-" + sha1_text(str(source.resolve())))
     work.mkdir(parents=True, exist_ok=True)
-    try:
-        outcome = translate_cues(
-            cues,
-            settings,
-            work,
-            log,
-            progress_cb=progress_cb,
-        )
-        output_cues = apply_translations(cues, outcome.texts, max_chars=settings.max_line_chars)
-        report = compare_timeline(cues, output_cues)
-        if not report.ok:
-            raise TranslationError("翻译后时间轴校验失败：" + "；".join(report.messages[:3]))
-        write_srt(destination, output_cues)
-        log(
-            "INFO",
-            f"SRT 翻译完成：{destination}（成功 {outcome.success_count} 条，"
-            f"失败 {outcome.failed_count} 条，跳过 {outcome.skipped_count} 条；失败项留空）",
-        )
-        return destination, outcome
-    finally:
-        if getattr(settings, "cleanup", True):
-            safe_rmtree(work, app_data_dir() / "tmp")
+    outcome = translate_cues(cues, settings, work, log, progress_cb=progress_cb)
+    outcome.require_publishable()
+    output_cues = apply_translations(cues, outcome.texts, max_chars=settings.max_line_chars)
+    report = compare_timeline(cues, output_cues)
+    if not report.ok:
+        raise TranslationError("翻译后时间轴校验失败：" + "；".join(report.messages[:3]))
+    write_srt(destination, output_cues)
+    log(
+        "INFO",
+        f"SRT 翻译完成：{destination}（成功 {outcome.success_count} 条，"
+        f"失败 {outcome.failed_count} 条，跳过 {outcome.skipped_count} 条；失败项留空）",
+    )
+    if getattr(settings, "cleanup", True):
+        safe_rmtree(work, app_data_dir() / "tmp")
+    return destination, outcome
 
 
 def retranslate_failed_srt(

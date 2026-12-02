@@ -16,6 +16,7 @@ __pycache__/
 /config.json
 /config.bad.*.json
 /queue_state.json
+/queue_state.json.lock
 /日志/
 /缓存/
 /临时文件/
@@ -28,6 +29,10 @@ __pycache__/
 !/软件/启动AI字幕.vbs
 /测试/*
 !/测试/test_hy_mt2.py
+!/测试/test_queue_ownership.py
+!/测试/test_media_integrity.py
+!/测试/test_shutdown_integrity.py
+!/测试/test_translation_integrity.py
 /read_docx.py
 /README_使用说明.md
 /使用说明.txt

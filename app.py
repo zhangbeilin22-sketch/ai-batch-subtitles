@@ -54,7 +54,7 @@ from core.hy_service import (
     stop_service as stop_hy_service,
 )
 from core.srt import Cue, has_kana, parse_srt, parse_srt_text, write_srt
-from core.state import JOB_VIDEO_SUFFIXES, STATUS_LABELS, Job, QueueStore
+from core.state import JOB_VIDEO_SUFFIXES, STATUS_LABELS, Job, QueueInUseError, QueueStore
 from core.translator import retranslate_failed_srt, test_translation, translate_srt_file
 
 try:
@@ -128,11 +128,11 @@ def enable_windows_dpi() -> None:
         pass
 
 
-def _scan_folder(folder: str, include_subfolders: bool) -> list[str]:
+def _scan_folder(folder: str, include_subfolders: bool, on_error=None) -> list[str]:
     results: list[str] = []
     skip_dirs = {"$RECYCLE.BIN", "System Volume Information", ".git", "__pycache__"}
     try:
-        for root, dirs, files in os.walk(folder):
+        for root, dirs, files in os.walk(folder, onerror=on_error):
             dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
             for name in files:
                 p = Path(root) / name
@@ -140,8 +140,9 @@ def _scan_folder(folder: str, include_subfolders: bool) -> list[str]:
                     results.append(str(p))
             if not include_subfolders:
                 break
-    except Exception:
-        pass
+    except OSError as exc:
+        if on_error:
+            on_error(exc)
     results.sort(key=lambda x: x.lower())
     return results
 
@@ -174,12 +175,16 @@ class App:
         )
         self.env_cache: dict | None = None
         self._scanning = False
+        self._choosing_input = False
         self._row_cache: dict[str, tuple] = {}
         self._closing = False
         self._last_env_check = 0.0
         self._service_starting = False
         self._patching = False
+        self._srt_translations = 0
+        self._testing_translation = False
         self._shutdown_armed = False
+        self._shutdown_waiting = False
         self._shutdown_dialog: tk.Toplevel | None = None
         self._shutdown_deadline = 0.0
         self._shutdown_tick = ""
@@ -206,7 +211,7 @@ class App:
         else:
             self.logger.warn("资源管理器拖放初始化失败；仍可用“添加视频/添加文件夹”")
         if self.store.loaded_recovery:
-            self.logger.info(f"已恢复上次队列：{self.store.loaded_recovery} 个中断/暂停任务回到等待队列")
+            self.logger.info(f"已恢复上次队列，更新了 {self.store.loaded_recovery} 个任务的状态或输出路径")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(80, self._start_service_async)
         self.root.after(140, self._check_env_async)
@@ -494,7 +499,7 @@ class App:
         ttk.Button(files, text="打开日志", command=lambda: open_file(LOG_PATH)).grid(row=8, column=2, sticky="e", padx=(6, 0), pady=4)
         ttk.Label(
             files,
-            text="输出固定为“电影名.zh-CN.srt”，与原视频同目录；原视频只读，不会修改。",
+            text="字幕与视频保存在同一目录，原视频只读。同名视频的字幕文件名会包含视频扩展名，例如 film.mp4.zh-CN.srt。",
             style="Muted.TLabel", wraplength=320,
         ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(10, 0))
 
@@ -599,24 +604,28 @@ class App:
             self.status_var.set("已勾选：全部任务完成后自动关机")
             self.logger.info("已勾选“全部任务完成后自动关机”（倒计时 60 秒，可在弹窗中取消）")
         else:
+            if self._shutdown_deadline and not self._cancel_auto_shutdown():
+                return
             self._shutdown_armed = False
             self.status_var.set("已取消：全部任务完成后自动关机")
             self.logger.info("已取消“全部任务完成后自动关机”")
-            if self._shutdown_dialog is not None or self._shutdown_deadline:
-                self._cancel_auto_shutdown(announce=False)
         try:
             self._persist_settings()
         except Exception as exc:
             self.logger.warn(f"保存自动关机设置失败：{exc}")
 
-    def _maybe_auto_shutdown(self, counts: dict) -> None:
+    def _maybe_auto_shutdown(self) -> None:
         """批次结束时判断是否满足自动关机条件。"""
-        if not self._shutdown_armed:
+        self._shutdown_waiting = False
+        if self._closing or not self._shutdown_armed or self._shutdown_deadline:
             return
         if self.runner.running or self.runner.stop_requested:
-            self.logger.info("批次被停止，保留已计划状态，不执行自动关机")
             return
-        allowed, reason = evaluate_shutdown(counts)
+        if (self._scanning or self._choosing_input or self._patching
+                or self._srt_translations or self._testing_translation):
+            self._shutdown_waiting = True
+            return
+        allowed, reason = evaluate_shutdown(self.store.counts())
         if not allowed:
             self.status_var.set(f"未自动关机：{reason}")
             self.logger.warn(f"未自动关机：{reason}")
@@ -631,17 +640,6 @@ class App:
             self.logger.info("自动关机已在完成前被取消")
             return
         delay = SHUTDOWN_DELAY_SECONDS
-        ok, detail = schedule_shutdown(
-            delay, "AI 批量字幕：全部任务已完成，即将自动关机"
-        )
-        if not ok:
-            self.status_var.set("自动关机失败")
-            self.logger.error(f"自动关机失败：{detail}")
-            messagebox.showwarning("自动关机失败", detail)
-            return
-        self._shutdown_deadline = time.time() + delay
-        self.logger.info(f"已计划 {delay} 秒后自动关机（{reason}）；可点击“取消关机”撤销")
-        self.status_var.set(f"{reason}，{delay} 秒后自动关机（可取消）")
         top = tk.Toplevel(self.root)
         top.title("即将自动关机")
         top.transient(self.root)
@@ -663,7 +661,6 @@ class App:
         row.pack(anchor="e")
         ttk.Button(row, text="立即关机", style="Danger.TButton", command=self._shutdown_now).pack(side="left", padx=(0, 6))
         ttk.Button(row, text="取消关机", command=self._cancel_auto_shutdown).pack(side="left")
-        self._shutdown_dialog = top
         top.lift()
         top.attributes("-topmost", True)
         # 先让窗口完成映射，再设置位置；否则 Windows 会忽略映射前的位置。
@@ -678,24 +675,44 @@ class App:
             top.geometry(f"{dlg_w}x{dlg_h}+{pos_x}+{pos_y}")
         except tk.TclError:
             pass
+        ok, detail = schedule_shutdown(
+            delay, "AI 批量字幕：全部任务已完成，即将自动关机"
+        )
+        if not ok:
+            top.destroy()
+            self.status_var.set("自动关机失败")
+            self.logger.error(f"自动关机失败：{detail}")
+            messagebox.showwarning("自动关机失败", detail)
+            return
+        self._shutdown_dialog = top
+        self._shutdown_deadline = time.monotonic() + delay
+        self.logger.info(f"已计划 {delay} 秒后自动关机（{reason}）；可点击“取消关机”撤销")
+        self.status_var.set(f"{reason}，{delay} 秒后自动关机（可取消）")
         self._update_shutdown_tick()
 
     def _update_shutdown_tick(self) -> None:
         if self._shutdown_dialog is None:
             return
-        remaining = max(0, int(round(self._shutdown_deadline - time.time())))
+        remaining = max(0, int(round(self._shutdown_deadline - time.monotonic())))
         try:
             self._shutdown_tick.set(f"{remaining} 秒后自动关机…")
             if remaining <= 0:
                 self._shutdown_tick.set("正在关机…")
-                self._shutdown_dialog = None
-                self._shutdown_deadline = 0.0
                 return
             self.root.after(500, self._update_shutdown_tick)
         except tk.TclError:
-            self._shutdown_dialog = None
+            pass
 
-    def _cancel_auto_shutdown(self, announce: bool = True, keep_checked: bool = False) -> None:
+    def _cancel_auto_shutdown(self, keep_checked: bool = False) -> bool:
+        if not self._shutdown_deadline:
+            return True
+        ok, detail = cancel_shutdown()
+        if not ok:
+            self.logger.error(f"取消自动关机失败：{detail}")
+            self.var_shutdown.set(True)
+            self.status_var.set("取消自动关机失败，系统可能仍会关机")
+            messagebox.showerror("取消自动关机失败", f"{detail}\n\n系统可能仍会关机。请再次点击“取消关机”。")
+            return False
         if self._shutdown_dialog is not None:
             try:
                 self._shutdown_dialog.destroy()
@@ -706,11 +723,17 @@ class App:
         if not keep_checked:
             self._shutdown_armed = False
             self.var_shutdown.set(False)
-        ok, detail = cancel_shutdown()
-        self.logger.info(detail if ok else f"取消自动关机：{detail}")
-        self.status_var.set("已取消自动关机" if ok else "已撤销勾选（系统无待取消的关机计划）")
-        if announce and not ok:
-            messagebox.showinfo("已取消自动关机", "已撤销自动关机勾选。系统当前没有待执行的关机计划。")
+        self.logger.info(detail)
+        self.status_var.set("自动关机倒计时已取消")
+        return True
+
+    def _prepare_new_work(self) -> bool:
+        if self._shutdown_deadline and not self._cancel_auto_shutdown(keep_checked=True):
+            return False
+        # 完成事件可能仍在 Tk 队列中。新工作开始后，旧批次不能重新安排关机。
+        if not self.runner.running:
+            self._shutdown_armed = False
+        return True
 
     def _shutdown_now(self) -> None:
         if not messagebox.askyesno("立即关机", "确定现在关机吗？已完成的字幕和进度都已保存。"):
@@ -722,12 +745,22 @@ class App:
             self.logger.error(f"立即关机失败：{detail}")
 
     # ----------------------------- 队列 -----------------------------
+    def _choose_input(self, dialog, **options):
+        if not self._prepare_new_work():
+            return None
+        self._choosing_input = True
+        try:
+            return dialog(**options)
+        finally:
+            self._choosing_input = False
+
     def add_files(self) -> None:
         if self._scanning:
             messagebox.showinfo("请稍候", "正在扫描上一个文件夹。")
             return
         video_types = " ".join(f"*{x}" for x in sorted(JOB_VIDEO_SUFFIXES))
-        paths = filedialog.askopenfilenames(
+        paths = self._choose_input(
+            filedialog.askopenfilenames,
             title="选择视频文件（可多选）",
             filetypes=[("视频文件", video_types), ("所有文件", "*.*")],
         )
@@ -738,7 +771,7 @@ class App:
         if self._scanning:
             messagebox.showinfo("请稍候", "正在扫描，请稍后再试。")
             return
-        folder = filedialog.askdirectory(title="选择包含电影/视频的文件夹（支持 NAS 网络路径）")
+        folder = self._choose_input(filedialog.askdirectory, title="选择包含电影/视频的文件夹（支持 NAS 网络路径）")
         if not folder:
             return
         self._scanning = True
@@ -749,8 +782,9 @@ class App:
         self.logger.info(f"扫描文件夹：{folder}（包含子文件夹：{'是' if include else '否'}）")
 
         def worker() -> None:
-            paths = _scan_folder(folder, include)
-            self.event_queue.put(("scan_done", paths, folder))
+            errors = []
+            paths = _scan_folder(folder, include, errors.append)
+            self.event_queue.put(("scan_done", paths, folder, errors))
 
         threading.Thread(target=worker, name="FolderScan", daemon=True).start()
 
@@ -766,6 +800,8 @@ class App:
             return
         if self._scanning:
             messagebox.showinfo("请稍候", "正在扫描拖入的文件夹，请稍后再拖。")
+            return
+        if not self._prepare_new_work():
             return
         files: list[str] = []
         folders: list[str] = []
@@ -804,13 +840,16 @@ class App:
 
         def worker() -> None:
             found = list(base_files)
+            errors = []
             for folder in folders:
-                found.extend(_scan_folder(folder, include))
-            self.event_queue.put(("drop_scan_done", found, len(folders), len(files)))
+                found.extend(_scan_folder(folder, include, errors.append))
+            self.event_queue.put(("drop_scan_done", found, len(folders), len(files), errors))
 
         threading.Thread(target=worker, name="DropFolderScan", daemon=True).start()
 
-    def _enqueue_paths(self, paths: list[str]) -> None:
+    def _enqueue_paths(self, paths: list[str], from_scan: bool = False) -> None:
+        if not from_scan and not self._prepare_new_work():
+            return
         cleaned: list[str] = []
         for p in paths:
             path = Path(p)
@@ -885,6 +924,8 @@ class App:
         if self.runner.running or self._patching:
             messagebox.showinfo("请稍候", "当前批次或补翻译仍在运行。")
             return
+        if not self._prepare_new_work():
+            return
         n = self.store.retry_failed()
         if n:
             self.logger.info(f"已重置 {n} 个失败任务，准备重试")
@@ -901,6 +942,8 @@ class App:
         if not selected:
             return
         count = 0
+        if not self._prepare_new_work():
+            return
         for job_id in selected:
             job = self.store.get(job_id)
             if job and job.status == "failed":
@@ -926,6 +969,8 @@ class App:
             return
         if not job.output or not Path(job.output).exists():
             messagebox.showwarning("找不到字幕", "输出 SRT 不存在，无法补翻译。")
+            return
+        if not self._prepare_new_work():
             return
         if not messagebox.askyesno(
             "补翻译失败字幕",
@@ -1021,14 +1066,13 @@ class App:
         if self._patching:
             messagebox.showinfo("请稍候", "正在补翻译失败字幕，完成后再开始批处理。")
             return
+        if not self._prepare_new_work():
+            return
         try:
             settings = self._persist_settings()
         except Exception as exc:
             messagebox.showerror("参数错误", str(exc))
             return
-        if self._shutdown_dialog is not None or self._shutdown_deadline:
-            # 开始新批次时撤销上一个批次的关机倒计时，勾选状态保持。
-            self._cancel_auto_shutdown(announce=False, keep_checked=True)
         try:
             self._ensure_service_sync()
         except Exception as exc:
@@ -1128,17 +1172,23 @@ class App:
                     self._handle_event(item[1])
                 elif kind == "scan_done":
                     self._scanning = False
+                    if item[3]:
+                        self._shutdown_armed = False
+                        self.logger.warn(f"部分目录扫描失败：{item[3][0]}")
                     self.btn_add_files.state(["!disabled"])
                     self.btn_add_folder.state(["!disabled"])
                     paths, folder = item[1], item[2]
                     if paths:
                         self.logger.info(f"文件夹扫描完成：{folder}，找到 {len(paths)} 个视频")
-                        self._enqueue_paths(paths)
+                        self._enqueue_paths(paths, from_scan=True)
                     else:
                         self.logger.warn(f"文件夹中没有找到视频：{folder}")
                         self.status_var.set("未找到视频")
                 elif kind == "drop_scan_done":
                     self._scanning = False
+                    if item[4]:
+                        self._shutdown_armed = False
+                        self.logger.warn(f"部分目录扫描失败：{item[4][0]}")
                     self.btn_add_files.state(["!disabled"])
                     self.btn_add_folder.state(["!disabled"])
                     paths, folder_count, file_count = item[1], int(item[2]), int(item[3])
@@ -1147,17 +1197,19 @@ class App:
                             f"拖入扫描完成：{file_count} 个文件 + {folder_count} 个文件夹，"
                             f"找到 {len(paths)} 个视频"
                         )
-                        self._enqueue_paths(paths)
+                        self._enqueue_paths(paths, from_scan=True)
                     else:
                         self.logger.warn("拖入的文件夹中没有找到视频")
                         self.status_var.set("拖入内容中未找到视频")
                 elif kind == "test_translation":
+                    self._testing_translation = False
                     ok, text, detail = item[1], item[2], item[3]
                     self.btn_test_trans.state(["!disabled"])
                     if ok:
                         self.logger.info(f"翻译测试成功（{detail}）：{text}")
                         messagebox.showinfo("翻译测试成功", f"后端：{detail}\n\n{text}")
                     else:
+                        self._shutdown_armed = False
                         self.logger.error(f"翻译测试失败：{detail}")
                         messagebox.showerror("翻译测试失败", detail)
                 elif kind == "service_progress":
@@ -1180,11 +1232,12 @@ class App:
                 elif kind == "srt_progress":
                     self.status_var.set(f"翻译 SRT {item[1]}/{item[2]}")
                 elif kind == "srt_translation":
+                    self._srt_translations -= 1
                     ok, out = bool(item[1]), str(item[2])
-                    success_count = int(item[3]) if len(item) > 3 else 0
-                    failed_count = int(item[4]) if len(item) > 4 else 0
-                    skipped_count = int(item[5]) if len(item) > 5 else 0
                     if ok:
+                        success_count, failed_count, skipped_count = map(int, item[3:6])
+                        if failed_count:
+                            self._shutdown_armed = False
                         self.status_var.set(
                             f"SRT 翻译完成：成功 {success_count} · 失败 {failed_count} · 跳过 {skipped_count}"
                         )
@@ -1199,6 +1252,7 @@ class App:
                             msg += "\n失败项已留空，保留时间轴和编号。"
                         messagebox.showinfo("SRT 翻译完成", msg)
                     else:
+                        self._shutdown_armed = False
                         self.status_var.set("SRT 翻译失败")
                         self.logger.error(f"SRT 翻译失败：{out}")
                         messagebox.showerror("SRT 翻译失败", out)
@@ -1208,6 +1262,8 @@ class App:
                     self._patching = False
                     job_id, success, remaining, err = item[1], int(item[2]), item[3], str(item[4] or "")
                     job = self.store.get(job_id)
+                    if err or remaining:
+                        self._shutdown_armed = False
                     if err:
                         self.status_var.set("补翻译失败")
                         self.logger.error(f"补翻译失败：{err}")
@@ -1243,6 +1299,8 @@ class App:
                     self._set_state(self.btn_patch, True)
         except Exception:
             pass
+        if self._shutdown_waiting:
+            self._maybe_auto_shutdown()
         self._refresh_queue()
         self._update_buttons()
         self.root.after(350, self._poll)
@@ -1263,7 +1321,7 @@ class App:
                 f"跳过 {counts.get('skipped', 0)} · 字幕成功 {subtitle_ok} / 失败 {subtitle_fail}"
             )
             self._refresh_queue(force=True)
-            self.root.after(300, lambda: self._maybe_auto_shutdown(counts))
+            self._maybe_auto_shutdown()
         elif typ == "job_failed":
             self.status_var.set("有任务失败，批次将继续处理下一部")
         elif typ == "paused":
@@ -1348,6 +1406,8 @@ class App:
                 active_progress = job.progress
         overall = (finished + active_progress / 100.0) / total * 100 if total else 0
         self.progress_var.set(overall)
+        if self._shutdown_deadline:
+            return  # 倒计时和取消失败提示应持续可见，直到系统确认撤销。
         if self.runner.running:
             if self.runner.paused:
                 state_text = "已暂停"
@@ -1540,11 +1600,14 @@ class App:
         if self.runner.running:
             messagebox.showinfo("批次运行中", "请等待当前批次结束后再单独测试翻译，避免与识别阶段争用显存。")
             return
+        if not self._prepare_new_work():
+            return
         try:
             settings = self._read_settings()
         except Exception as exc:
             messagebox.showerror("参数错误", str(exc))
             return
+        self._testing_translation = True
         self.btn_test_trans.state(["disabled"])
         self.status_var.set("正在确认 Hy-MT2 服务…")
         sample = "今日はとてもいい天気ですね。一緒に映画を観に行きましょう。"
@@ -1565,7 +1628,8 @@ class App:
         if self.runner.running:
             messagebox.showinfo("批次运行中", "请等待当前批次结束后再翻译字幕文件。")
             return
-        path = filedialog.askopenfilename(
+        path = self._choose_input(
+            filedialog.askopenfilename,
             title="选择要翻译的 SRT 字幕",
             filetypes=[("SubRip 字幕", "*.srt"), ("所有文件", "*.*")],
         )
@@ -1590,6 +1654,7 @@ class App:
         ):
             return
         self.status_var.set("正在翻译 SRT 字幕…")
+        self._srt_translations += 1
 
         def worker() -> None:
             try:
@@ -1603,7 +1668,7 @@ class App:
                      outcome.failed_count, outcome.skipped_count)
                 )
             except Exception as exc:
-                self.event_queue.put(("srt_translation", False, "", sanitize_message(str(exc), 800)))
+                self.event_queue.put(("srt_translation", False, sanitize_message(str(exc), 800)))
 
         threading.Thread(target=worker, name="SRTTranslation", daemon=True).start()
 
@@ -1619,15 +1684,8 @@ class App:
                 return
             self.logger.info("用户关闭程序，正在停止批次")
             self.runner.shutdown()
-        if self._shutdown_dialog is not None or self._shutdown_deadline:
-            ok, detail = cancel_shutdown()
-            self.logger.info(f"退出程序，已取消自动关机：{detail}")
-            self._shutdown_dialog = None
-            self._shutdown_deadline = 0.0
-            try:
-                self.var_shutdown.set(False)
-            except tk.TclError:
-                pass
+        if self._shutdown_deadline and not self._cancel_auto_shutdown():
+            return
         try:
             self._persist_settings()
         except Exception as exc:
@@ -1647,6 +1705,19 @@ class App:
 
 # ----------------------------- 无界面/自检 -----------------------------
 def _headless(args) -> int:
+    store = QueueStore(Path(args.state) if args.state else STATE_PATH)
+    try:
+        try:
+            store.load()
+        except (OSError, QueueInUseError) as exc:
+            print(f"无法打开队列：{exc}", file=sys.stderr)
+            return 2
+        return _run_headless(args, store)
+    finally:
+        store.close()
+
+
+def _run_headless(args, store: QueueStore) -> int:
     ensure_runtime_dirs()
     settings = load_settings()
     if args.no_cleanup:
@@ -1657,12 +1728,6 @@ def _headless(args) -> int:
         settings.use_vad = True
     if args.chunk:
         settings.chunk_seconds = args.chunk
-    if args.state:
-        state_path = Path(args.state)
-    else:
-        state_path = STATE_PATH
-    store = QueueStore(state_path)
-    store.load()
     if args.retry_failed:
         n = store.retry_failed()
         if n:
@@ -1713,7 +1778,7 @@ def _headless(args) -> int:
     runner = BatchRunner(store, lambda: settings, logger, lambda event: None)
     if not runner.start():
         print("没有待处理任务。")
-        return 0
+        return 1 if store.counts().get("failed") else 0
     last_status = ""
     while runner.running:
         time.sleep(0.5)
@@ -1841,6 +1906,7 @@ def _gui_check() -> int:
         assert app.chk_shutdown is not None
         assert app.var_shutdown.get() in (True, False)
         root.destroy()
+        app.store.close()
         print("GUI 自检：通过")
         return 0
     except Exception:
@@ -1951,7 +2017,12 @@ def main() -> int:
     except Exception:
         root = tk.Tk()
     try:
-        App(root)
+        app = App(root)
+    except QueueInUseError as exc:
+        root.withdraw()
+        messagebox.showwarning("队列正在使用", str(exc), parent=root)
+        root.destroy()
+        return 2
     except Exception:
         err = traceback.format_exc()
         try:
@@ -1964,7 +2035,10 @@ def main() -> int:
         except Exception:
             print(err, file=sys.stderr)
         return 1
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        app.store.close()
     return 0
 
 

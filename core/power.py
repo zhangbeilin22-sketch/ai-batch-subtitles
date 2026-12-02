@@ -106,8 +106,9 @@ def cancel() -> tuple[bool, str]:
         return False, f"取消关机失败：{exc}"
     if code == 0:
         return True, detail or "已取消自动关机"
-    # 没有待取消的关机计划时，shutdown /a 会返回 1116，属于正常情况。
-    return False, detail or f"没有可取消的关机计划（返回 {code}）"
+    if code == 1116:  # ERROR_NO_SHUTDOWN_IN_PROGRESS，也可能已由用户在系统中取消。
+        return True, detail or "系统已没有待执行的关机计划"
+    return False, detail or f"取消关机的系统命令返回 {code}"
 
 
 def shutdown_now() -> tuple[bool, str]:
